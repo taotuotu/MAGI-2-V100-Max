@@ -1,0 +1,113 @@
+{
+  "1": {
+    "class_type": "MAGI2LoadModel",
+    "inputs": {
+      "model": "qtip_2bit_sharded",
+      "ram_gb": 103.0,
+      "vram_preset": "Manual",
+      "vram_cache_gb": 22.0,
+      "experts_per_batch": 16,
+      "token_chunk": 512,
+      "prefetch": true,
+      "fast_grouped_mm": true,
+      "direct_io": true,
+      "model_path_override": "",
+      "progressive_experts_dir": "Auto",
+      "progressive_bpw": "Auto"
+    }
+  },
+  "2": {
+    "class_type": "MAGI2W4A8TextEncode",
+    "inputs": {
+      "text_encoder": "auto",
+      "prompt": "A red fox walks across fresh snow beside a quiet pine forest at sunrise. Low golden sunlight illuminates the fur and falling snow. Soft wind moves through the pines with gentle crunching footsteps. No music or speech.",
+      "tokenizer_dir": ""
+    }
+  },
+  "3": {
+    "class_type": "MAGI2EmptyLatent",
+    "inputs": {
+      "width": 640,
+      "height": 352,
+      "seconds": 5.0,
+      "fps": 12.5,
+      "batch_size": 1,
+      "vae_name": "auto"
+    }
+  },
+  "4": {
+    "class_type": "MAGI2Sampler",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "2",
+        0
+      ],
+      "latent_image": [
+        "3",
+        0
+      ],
+      "seed": 42,
+      "steps": 16,
+      "sampler_name": "euler",
+      "scheduler": "magi2_shifted",
+      "speed_mode": "Exact",
+      "live_metrics": true,
+      "top_k": 8,
+      "video_shift": 7.0,
+      "audio_shift": 3.0,
+      "attention_backend": "Default",
+      "spark_keep_percent": 30.0,
+      "spark_warmup": "Flash H8",
+      "preview_step": 0,
+      "save_resume_checkpoint": false,
+      "sm70_kernel_profile": "V100 Max (optimized)"
+    }
+  },
+  "5": {
+    "class_type": "MAGI2Decode",
+    "inputs": {
+      "samples": [
+        "4",
+        0
+      ],
+      "video_decoder": "auto",
+      "audio_decoder": "auto",
+      "tile_size": 256,
+      "audio_stats_override": "",
+      "clip_index": 0
+    }
+  },
+  "6": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": [
+        "5",
+        0
+      ],
+      "audio": [
+        "5",
+        1
+      ],
+      "fps": [
+        "5",
+        2
+      ]
+    }
+  },
+  "7": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "6",
+        0
+      ],
+      "filename_prefix": "video/MAGI-2/MAGI-2-V100-Max-16step",
+      "format": "mp4",
+      "codec": "auto"
+    }
+  }
+}

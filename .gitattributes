@@ -1,0 +1,8 @@
+# Preserve supplied license, patch and hash-checked test assets verbatim.
+LICENSE -text
+NOTICE -text
+*.patch -text
+*.mp4 -text
+*.jpg -text
+*.sh text eol=lf
+*.py text eol=lf

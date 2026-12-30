@@ -1,0 +1,1021 @@
+diff --git a/__init__.py b/__init__.py
+index 9a57a08..3ec1b56 100644
+--- a/__init__.py
++++ b/__init__.py
+@@ -1,10 +1,5 @@
+ """ComfyUI custom node for running unified W4A8 MAGI-2 (.safetensors) via low-VRAM NVMe streaming."""
+ 
+-import torch
+-if torch.cuda.is_available() and torch.cuda.get_device_capability(0)==(7,0):
+-    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction=False
+-    torch.backends.cuda.matmul.allow_tf32=False
+-
+ from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+ 
+ try:
+diff --git a/backend/attention.py b/backend/attention.py
+index 33cd899..9e5131f 100644
+--- a/backend/attention.py
++++ b/backend/attention.py
+@@ -36,6 +36,17 @@ def dispatch(original):
+             # Never silently approximate attention to get it working.
+             if mode != "Default":
+                 _tell_once("Pre-Ampere GPU: using exact attention instead of " + mode)
++            # Opt-in SM70 full (never sparse) GQA sink experiments.
++            import os
++            choice = os.environ.get("MAGI2_SM70_ATTN", "off")
++            if choice != "off":
++                from .attention_sm70_gqa import attend, supported, MODES
++                if choice not in MODES:
++                    raise ValueError("MAGI2_SM70_ATTN must be off/lse-view/lse-packed/triton")
++                if supported(q, k, v, sinks, valid):
++                    candidate = attend(q, k, v, sinks, valid, choice)
++                    _tell_once("SM70 full GQA exact sink candidate: " + choice)
++                    return candidate
+             return without_flash(q, k, v, sinks, valid)
+         if mode == "Default" or not valid:
+             return original(q, k, v, sinks, valid, *args, **kwargs)
+diff --git a/backend/attention_sm70_gqa.py b/backend/attention_sm70_gqa.py
+new file mode 100644
+index 0000000..4453b64
+--- /dev/null
++++ b/backend/attention_sm70_gqa.py
+@@ -0,0 +1,137 @@
++"""Experimental no-padding SM70 full-context GQA with exact learned softmax sinks.
++
++Non-causal *only*; all valid queries attend every valid key. No sparse approximation.
++The sink has a learned logit per *query* head but contributes zero to numerator.
++Keep default off until probe verifies on V100. PyTorch mode uses FP16 output of
++ordinary SDPA followed by FP32 sink scaling (one extra FP16 rounding).
++Triton mode includes sink in running FP32 online-softmax statistics.
++"""
++import os
++import math
++from importlib.metadata import version
++
++import torch
++
++TRITON_PIN = "3.6.0+sm7x.2adbae8bc2"
++MODES = ("lse-view", "lse-packed", "triton")
++_LAST_KERNEL = None
++
++
++def supported(q, k, v, sinks, valid):
++    if not (q.is_cuda and q.dtype == k.dtype == v.dtype == torch.float16
++            and q.device == k.device == v.device == sinks.device
++            and torch.cuda.get_device_capability(q.device) == (7, 0)
++            and q.ndim == k.ndim == v.ndim == 3 and k.shape == v.shape):
++        return False
++    length, heads, dim = q.shape
++    return (dim == k.shape[-1] == 128 and k.shape[1] > 0
++            and heads % k.shape[1] == 0
++            and 0 < valid <= min(length, len(k))
++            and sinks.shape == (heads,) and sinks.dtype == torch.float32
++            and sinks.is_contiguous()
++            and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
++            and all((len(t)-1)*t.stride(0)+(t.shape[1]-1)*t.stride(1)+t.shape[-1] < 2**31 for t in (q,k,v)))
++
++
++def _aten_lse(q, k, v, scale):
++    # PyTorch 2.9.1 CUDA efficient-attention path returns natural log LSE
++    # (axis 2 may be rounded up for backward; only use real query rows).
++    return torch.ops.aten._scaled_dot_product_efficient_attention(
++        q, k, v, None, True, 0.0, False, scale=scale)[:2]
++
++
++def _cpu_lse(q, k, v, scale):
++    # Small CPU oracle for testing logical packing, not a production path.
++    logits = (q.float() @ k.float().transpose(-1, -2)) * scale
++    lse = logits.logsumexp(-1)
++    return (logits.softmax(-1) @ v.float()).to(q.dtype), lse
++
++
++def lse_gqa(q, k, v, sinks, valid, mode="lse-view", *, run_lse=_aten_lse):
++    """Use independent query rows over common k,v, removing 8 padding columns.
++    One KV group per call bounds workspace to one-eighth of total heads.
++    lse-view: expand KV head dimension with zero stride, no memory copy.
++    lse-packed: merge head copies into additional query rows (no coupled/causal mask)
++    and use one original KV head, without allocating repeated KV.
++    """
++    if not valid:
++        return torch.zeros_like(q)
++    h, g, d = q.shape[1], k.shape[1], q.shape[-1]
++    r = h // g
++    out = torch.empty_like(q)
++    out[valid:].zero_()
++    scale = d ** -0.5
++    for group in range(g):
++        lo, hi = group * r, (group + 1) * r
++        x = q[:valid, lo:hi]  # S,R,D
++        keys = k[:valid, group].view(1, 1, valid, d)
++        vals = v[:valid, group].view(1, 1, valid, d)
++        if mode == "lse-view":
++            xx = x.transpose(0, 1)[None]
++            kk = keys.expand(1, r, valid, d)
++            vv = vals.expand(1, r, valid, d)
++            y, lse = run_lse(xx, kk, vv, scale)
++            # y [1,R,S,D], lse[1,R,padded S]
++            w = torch.sigmoid(lse[0, :, :valid].float() - sinks[lo:hi, None].float())
++            # in-place multiply avoids an FP32 buffer the size of y; TensorIterator
++            # promotes the calculation to FP32 then casts to output's FP16 dtype.
++            y[0].mul_(w[..., None])
++            out[:valid, lo:hi].copy_(y[0].transpose(0, 1))
++        elif mode == "lse-packed":
++            # Flatten is a small query-only copy when x.stride(0) != R*D.
++            # Order token then query head, so each row's sink is its original head.
++            xx = x.reshape(1, 1, valid * r, d)
++            y, lse = run_lse(xx, keys, vals, scale)
++            w = torch.sigmoid(lse[0, 0, :valid * r].reshape(valid, r).float()
++                              - sinks[None, lo:hi].float())
++            y = y[0, 0].reshape(valid, r, d)
++            y.mul_(w[..., None])
++            out[:valid, lo:hi].copy_(y)
++        else:
++            raise ValueError(f"unknown LSE mode: {mode}")
++    return out
++
++
++def _load_triton():
++    if version("triton") != TRITON_PIN:
++        raise RuntimeError(f"SM70 attention requires verified Triton {TRITON_PIN}")
++    from .attention_sm70_triton import kernel, triton
++    return kernel, triton
++
++
++def triton_gqa(q, k, v, sinks, valid, *, bm=64, bn=64, warps=4, stages=1):
++    """Group query-head tiles by owning KV head; no pre-expansion or D padding.
++    All logits are used; only FP16 dot operands and FP32 accumulation/statistics.
++    """
++    global _LAST_KERNEL
++    if not valid:
++        return torch.zeros_like(q)
++    if bm not in (32, 64, 128) or bn not in (32, 64, 128):
++        raise ValueError("BM/BN must be 32,64,128")
++    if warps not in (4, 8) or stages not in (1, 2):
++        raise ValueError("warps must be 4/8 and stages 1/2")
++    kernel, triton = _load_triton()
++    h, g, d = q.shape[1], k.shape[1], q.shape[-1]
++    r = h // g
++    # Force output to canonical contiguous S,H,D so store mapping is explicit.
++    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
++    out[valid:].zero_()
++    _LAST_KERNEL = kernel[(triton.cdiv(valid * r, bm), g)](
++        q, k, v, sinks, out, valid, h, g, r,
++        q.stride(0), q.stride(1), k.stride(0), k.stride(1),
++        v.stride(0), v.stride(1),
++        D=d, BM=bm, BN=bn, SCALE_LOG2=(d ** -0.5)*math.log2(math.e),
++        num_warps=warps, num_stages=stages)
++    return out
++
++
++def attend(q,k,v,sinks,valid,mode):
++    if mode in ("lse-view", "lse-packed"):
++        return lse_gqa(q, k, v, sinks, valid, mode)
++    if mode == "triton":
++        return triton_gqa(q, k, v, sinks, valid,
++                          bm=int(os.getenv("MAGI2_SM70_ATTN_BM", "64")),
++                          bn=int(os.getenv("MAGI2_SM70_ATTN_BN", "64")),
++                          warps=int(os.getenv("MAGI2_SM70_ATTN_WARPS", "4")),
++                          stages=int(os.getenv("MAGI2_SM70_ATTN_STAGES", "1")))
++    raise ValueError(f"unknown MAGI2_SM70_ATTN: {mode}")
+diff --git a/backend/attention_sm70_triton.py b/backend/attention_sm70_triton.py
+new file mode 100644
+index 0000000..10731d6
+--- /dev/null
++++ b/backend/attention_sm70_triton.py
+@@ -0,0 +1,46 @@
++"""Native SM70 attention kernel (for already-verified Peuqui Triton overlay only)."""
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def kernel(Q,K,V,Sink,O, valid,
++           H:tl.constexpr, G:tl.constexpr, R:tl.constexpr,
++           qs:tl.constexpr,qh:tl.constexpr,
++           ks:tl.constexpr,kh:tl.constexpr,
++           vs:tl.constexpr,vh:tl.constexpr,
++           D:tl.constexpr,BM:tl.constexpr,BN:tl.constexpr,
++           SCALE_LOG2:tl.constexpr):
++    group=tl.program_id(1)
++    rm=tl.program_id(0)*BM+tl.arange(0,BM)
++    token=rm//R
++    head=group*R+rm%R
++    d=tl.arange(0,D)
++    n=tl.arange(0,BN)
++    # Multiple query heads sharing one KV head belong to each tile.
++    # Load original strided S,H,D tensors without K/V repeat/transpose copies.
++    q=tl.load(Q+token[:,None]*qs+head[:,None]*qh+d[None,:],
++              token[:,None]<valid,other=0.)
++    # One learned sink at the beginning of each row's normalization, zero value.
++    # Scores/m are expressed in log2 units, m starts at sink, l starts at exp2(0).
++    m=tl.load(Sink+head).to(tl.float32)*1.4426950408889634
++    l=tl.full((BM,),1.,tl.float32)
++    acc=tl.zeros((BM,D),tl.float32)
++    for start in range(0,tl.cdiv(valid,BN)):
++        rn=start*BN+n
++        k=tl.load(K+rn[:,None]*ks+group*kh+d[None,:],
++                  rn[:,None]<valid,other=0.)
++        scores=tl.dot(q,tl.trans(k))*SCALE_LOG2
++        scores=tl.where(rn[None,:]<valid,scores,-float("inf"))
++        new_m=tl.maximum(m,tl.max(scores,1))
++        p=tl.exp2(scores-new_m[:,None])
++        alpha=tl.exp2(m-new_m)
++        l=l*alpha+tl.sum(p,1)
++        acc=acc*alpha[:,None]
++        v=tl.load(V+rn[:,None]*vs+group*vh+d[None,:],
++                  rn[:,None]<valid,other=0.)
++        acc=tl.dot(p.to(tl.float16),v,acc)
++        m=new_m
++    y=acc/l[:,None]
++    tl.store(O+token[:,None]*(H*D)+head[:,None]*D+d[None,:],
++             y.to(tl.float16),token[:,None]<valid)
+diff --git a/backend/pipeline.py b/backend/pipeline.py
+index c51035e..1c40957 100644
+--- a/backend/pipeline.py
++++ b/backend/pipeline.py
+@@ -98,6 +98,10 @@ def _sdpa_flash_attn_func(
+ def ensure_magi2_imports(_code_dir: Path | str | None = None) -> None:
+     """Prepare the bundled MAGI-2 model code: exact SDPA attention without flash_attn, chunked low-VRAM layers."""
+     os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
++    if legacy_cuda(get_device()):
++        # Match the tested CLI precision on Volta; never use reduced-precision accumulation.
++        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
++        torch.backends.cuda.matmul.allow_tf32 = False
+     injected_stub = False
+     if "flash_attn" not in sys.modules:
+         try:
+@@ -1348,6 +1352,9 @@ def sample_latents(
+         attention_label = f"Spark (keep {float(spark_keep_percent):g}%, first 20% {spark_warmup})"
+     seq0 = clip_seqs[0]
+     layout_token = layout.set((seq0.V, seq0.valid - seq0.V - seq0.A - prompt_texts[clip_prompt_idx[0]].shape[0]))
++    kernel_label = os.environ.get("MAGI2_PROFILE_LABEL", "")
++    if kernel_label:
++        attention_label += " | " + kernel_label
+     ckpt_path: Path | None = None
+     if save_resume_checkpoint and (use_official_euler or (sampler is None and sigmas is None and sampler_name == "euler")):
+         ckpt_path = _make_checkpoint_path(
+diff --git a/backend/sm70_mhc.py b/backend/sm70_mhc.py
+new file mode 100644
+index 0000000..e4d157d
+--- /dev/null
++++ b/backend/sm70_mhc.py
+@@ -0,0 +1,70 @@
++"""Optional FP32 four-stream mixing kernels; no quantization or attention changes."""
++from __future__ import annotations
++import os
++import torch
++import triton
++import triton.language as tl
++
++@triton.jit
++def _mixed(S, P, O, T:tl.constexpr, C:tl.constexpr, BT:tl.constexpr, BC:tl.constexpr):
++    t=tl.program_id(0)*BT+tl.arange(0,BT)
++    c=tl.program_id(1)*BC+tl.arange(0,BC)
++    mask=(t[:,None]<T)&(c[None,:]<C)
++    sbase=t[:,None]*4*C+c[None,:]
++    x0=tl.load(S+sbase,mask,other=0).to(tl.float32)
++    x1=tl.load(S+sbase+C,mask,other=0).to(tl.float32)
++    x2=tl.load(S+sbase+2*C,mask,other=0).to(tl.float32)
++    x3=tl.load(S+sbase+3*C,mask,other=0).to(tl.float32)
++    p0=tl.load(P+t*4,t<T,other=0).to(tl.float32)[:,None]
++    p1=tl.load(P+t*4+1,t<T,other=0).to(tl.float32)[:,None]
++    p2=tl.load(P+t*4+2,t<T,other=0).to(tl.float32)[:,None]
++    p3=tl.load(P+t*4+3,t<T,other=0).to(tl.float32)[:,None]
++    z=tl.fma(p3,x3,tl.fma(p2,x2,tl.fma(p1,x1,p0*x0)))
++    tl.store(O+t[:,None]*C+c[None,:],z,mask)
++
++@triton.jit
++def _post(S, X, P, R, O, T:tl.constexpr, C:tl.constexpr, BT:tl.constexpr, BC:tl.constexpr):
++    t=tl.program_id(0)*BT+tl.arange(0,BT)
++    c=tl.program_id(1)*BC+tl.arange(0,BC)
++    mask=(t[:,None]<T)&(c[None,:]<C)
++    sbase=t[:,None]*4*C+c[None,:]
++    x0=tl.load(S+sbase,mask,other=0).to(tl.float32)
++    x1=tl.load(S+sbase+C,mask,other=0).to(tl.float32)
++    x2=tl.load(S+sbase+2*C,mask,other=0).to(tl.float32)
++    x3=tl.load(S+sbase+3*C,mask,other=0).to(tl.float32)
++    y=tl.load(X+t[:,None]*C+c[None,:],mask,other=0).to(tl.float32)
++    for j in tl.static_range(4):
++        p=tl.load(P+t*4+j,t<T,other=0).to(tl.float32)[:,None]
++        rbase=t*16+j*4
++        r0=tl.load(R+rbase,t<T,other=0).to(tl.float32)[:,None]
++        r1=tl.load(R+rbase+1,t<T,other=0).to(tl.float32)[:,None]
++        r2=tl.load(R+rbase+2,t<T,other=0).to(tl.float32)[:,None]
++        r3=tl.load(R+rbase+3,t<T,other=0).to(tl.float32)[:,None]
++        z=tl.fma(r3,x3,tl.fma(r2,x2,tl.fma(r1,x1,r0*x0)))
++        spread=p*y
++        tl.store(O+sbase+j*C,z+spread,mask)
++
++_FAILED=set()
++def enabled(*ts):
++    return (os.getenv('MAGI2_SM70_MHC','0')=='1' and ts[0].is_cuda and str(ts[0].device) not in _FAILED and
++            torch.cuda.get_device_capability(ts[0].device)==(7,0) and all(t.is_contiguous() and t.device==ts[0].device and t.dtype==torch.float16 for t in ts))
++def mixed(s,p):
++    if s.ndim!=3 or s.shape[1]!=4 or p.shape!=(s.shape[0],4) or not enabled(s,p):return None
++    T,_,C=s.shape; y=torch.empty((T,C),device=s.device,dtype=s.dtype)
++    try:
++        _mixed[(triton.cdiv(T,4),triton.cdiv(C,512))](s,p,y,T,C,4,512,num_warps=8,enable_fp_fusion=False)
++        return y
++    except torch.cuda.OutOfMemoryError: raise
++    except Exception as e:
++        print('[MAGI2-MHC] fallback pre',type(e).__name__,str(e)[:200],flush=True);_FAILED.add(str(s.device));return None
++
++def post(s,x,p,r,reuse=False):
++    if s.ndim!=3 or s.shape[1]!=4 or x.shape!=(s.shape[0],s.shape[2]) or p.shape!=(s.shape[0],4) or r.shape!=(s.shape[0],4,4) or not enabled(s,x,p,r):return None
++    T,_,C=s.shape; y=s if reuse and not torch.is_grad_enabled() else torch.empty_like(s)
++    # In-place safe: every CTA loads all four old streams for its own row/feature tile before writing them, with no cross-tile dependency.
++    try:
++        _post[(triton.cdiv(T,4),triton.cdiv(C,512))](s,x,p,r,y,T,C,4,512,num_warps=8,enable_fp_fusion=False)
++        return y
++    except torch.cuda.OutOfMemoryError: raise
++    except Exception as e:
++        print('[MAGI2-MHC] fallback post',type(e).__name__,str(e)[:200],flush=True);_FAILED.add(str(s.device));return None
+diff --git a/backend/sm70_qtip2_opt.py b/backend/sm70_qtip2_opt.py
+new file mode 100644
+index 0000000..4dba5dc
+--- /dev/null
++++ b/backend/sm70_qtip2_opt.py
+@@ -0,0 +1,101 @@
++"""Opt-in SM70 QTIP TCQ2 decode: exact FP32 scales, flat byte tiles.
++
++No new weight representation, approximated LUT, or FP8 arithmetic. Compare with
++existing _sm70_qtip2_decode and _unpack_qtip_rotated_triton before deployment.
++"""
++import os
++import torch
++import triton
++import triton.language as tl
++
++@triton.jit
++def _e4m3fn_to_fp32(u):
++    # E4M3FN values are exactly representable as FP32. Build normal float bits
++    # directly; subnormals = m * 2^-9. Sign-bit must survive negative zero.
++    u = u.to(tl.uint32)
++    e = (u >> 3) & 15
++    m = u & 7
++    sig = (u & 128) << 24
++    normal = ((e + 120) << 23) | (m << 20) | sig
++    sub = (m.to(tl.float32) * 0.001953125).to(tl.uint32, bitcast=True) | sig
++    nanbits = 0x7FC00000 | sig
++    raw = tl.where(e == 0, sub, tl.where((e == 15) & (m == 7), nanbits, normal))
++    return raw.to(tl.float32, bitcast=True)
++
++@triton.jit
++def _flat_decode(PK, SR, SC, LUT, OUT,
++                 SIZE: tl.constexpr, NB: tl.constexpr, GS: tl.constexpr,
++                 BLOCK: tl.constexpr, PAIR: tl.constexpr, INTERLEAVE: tl.constexpr):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    valid = i < SIZE
++    row = i // NB
++    j = i % NB
++    cur = tl.load(PK + i, valid, other=0).to(tl.uint32)
++    prev = tl.load(PK + i - 1, valid & (j != 0), other=0).to(tl.uint32)
++    # Edge indices from overlapping 10-bit trellis windows.
++    e0 = ((prev & 3) << 8) | (prev & 240) | (cur & 15)
++    e1 = ((prev & 48) << 4) | ((cur & 15) << 4) | (cur >> 4)
++    if PAIR:
++        # LUT entries are two adjacent F32 values; one aligned 64-bit load
++        # replaces two scalar gathers, without changing any value bits.
++        pair0 = tl.load(LUT + e0, valid, other=0).to(tl.uint64)
++        pair1 = tl.load(LUT + e1, valid, other=0).to(tl.uint64)
++        v0 = pair0.to(tl.uint32).to(tl.float32, bitcast=True)
++        v1 = (pair0 >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
++        v2 = pair1.to(tl.uint32).to(tl.float32, bitcast=True)
++        v3 = (pair1 >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
++    else:
++        v0 = tl.load(LUT + e0 * 2, valid, other=0.)
++        v1 = tl.load(LUT + e0 * 2 + 1, valid, other=0.)
++        v2 = tl.load(LUT + e1 * 2, valid, other=0.)
++        v3 = tl.load(LUT + e1 * 2 + 1, valid, other=0.)
++    # This is identical to row*groups + j//(GS//4) when NB aligns to GS/4.
++    sr = _e4m3fn_to_fp32(tl.load(SR + i // (GS // 4), valid, other=0))
++    sc = tl.load(SC + row, valid, other=0.).to(tl.float32)
++    scale = sr * sc
++    a, b, c, d = (v0 * scale).to(tl.float16), (v1 * scale).to(tl.float16), (v2 * scale).to(tl.float16), (v3 * scale).to(tl.float16)
++    if INTERLEAVE:
++        # tl.interleave(a,c)=[a0,c0,a1,c1,...]; nested interleave
++        # produces [a0,b0,c0,d0,a1,b1,c1,d1,...] for contiguous stores.
++        vals = tl.interleave(tl.interleave(a, c), tl.interleave(b, d))
++        o = tl.program_id(0) * (4 * BLOCK) + tl.arange(0, 4 * BLOCK)
++        tl.store(OUT + o, vals, o < SIZE * 4)
++    else:
++        tl.store(OUT + i * 4 + 0, a, valid)
++        tl.store(OUT + i * 4 + 1, b, valid)
++        tl.store(OUT + i * 4 + 2, c, valid)
++        tl.store(OUT + i * 4 + 3, d, valid)
++
++def unpack(packed, sr, sc, lut, group_size=64, out=None, *,
++           block=256, warps=4, pair=True, interleave=True):
++    """Strict opt-in candidate; throws on unsupported geometry so caller can fallback."""
++    if not packed.is_cuda or torch.cuda.get_device_capability(packed.device) != (7, 0):
++        raise ValueError("SM70 QTIP2 opt requires Volta CUDA")
++    if packed.dtype != torch.uint8 or sr.dtype != torch.float8_e4m3fn or sc.dtype != torch.float32 or lut.dtype != torch.float32:
++        raise ValueError("unexpected QTIP TCQ2 checkpoint types")
++    nb = packed.shape[-1]
++    size = packed.numel()
++    shape = (*packed.shape[:-1], 4 * nb)
++    if (group_size != 64 or nb not in (128, 512) or size <= 0 or size * 4 >= 2**31
++            or tuple(sr.shape) != (*packed.shape[:-1], nb * 4 // group_size)
++            or sc.numel() != size // nb or tuple(lut.shape) != (1024, 2)):
++        raise ValueError("unexpected QTIP2 geometry")
++    if any(t.device != packed.device for t in (sr, sc, lut)):
++        raise ValueError("mixed devices")
++    if block not in (64,128,256,512,1024) or warps not in (2,4,8):
++        raise ValueError("invalid configuration")
++    if out is None or tuple(out.shape) != shape or out.dtype != torch.float16 or out.device != packed.device or not out.is_contiguous():
++        out = torch.empty(shape, dtype=torch.float16, device=packed.device)
++    lut = lut.contiguous()
++    _flat_decode[(triton.cdiv(size, block),)](
++        packed.contiguous(), sr.view(torch.uint8).contiguous(), sc.contiguous(),
++        lut.view(torch.int64) if pair else lut, out, SIZE=size, NB=nb, GS=group_size,
++        BLOCK=block, PAIR=pair, INTERLEAVE=interleave, num_warps=warps, enable_fp_fusion=False)
++    return out
++
++def from_env(packed, sr, sc, lut, group_size=64, out=None):
++    return unpack(packed, sr, sc, lut, group_size, out,
++                  block=int(os.getenv("MAGI2_SM70_QTIP2_BLOCK","256")),
++                  warps=int(os.getenv("MAGI2_SM70_QTIP2_WARPS","4")),
++                  pair=os.getenv("MAGI2_SM70_QTIP2_PAIR","1")=="1",
++                  interleave=os.getenv("MAGI2_SM70_QTIP2_INTERLEAVE","1")=="1")
+diff --git a/backend/sm70_w4a8_fused.py b/backend/sm70_w4a8_fused.py
+new file mode 100644
+index 0000000..77d4a3e
+--- /dev/null
++++ b/backend/sm70_w4a8_fused.py
+@@ -0,0 +1,99 @@
++"""Optional native SM70 W4A8 unpack / inverse ConvRot.
++
++Default disabled. Set MAGI2_SM70_W4_MODE=unpack or butterfly and point
++MAGI2_SM70_W4_LIB at the parent-validated libmagi_w4a8_sm70.so.
++Unpack preserves original FP32 rotation and row chunks; butterfly changes
++FP32 summation order, require model-level A/B before selecting it.
++"""
++from __future__ import annotations
++import ctypes
++import os
++import warnings
++from pathlib import Path
++import torch
++
++_LIBS = {}
++_WARNED = set()
++
++
++def _failure(msg: str):
++    if os.getenv("MAGI2_SM70_W4_STRICT", "0") == "1":
++        raise RuntimeError(msg)
++    if msg not in _WARNED:
++        warnings.warn(msg + "; using the original SM70 W4 path", RuntimeWarning)
++        _WARNED.add(msg)
++    return None
++
++
++def _load_lib():
++    path = os.getenv("MAGI2_SM70_W4_LIB", str(Path(__file__).with_name("libmagi_w4a8_sm70.so")))
++    if path in _LIBS:
++        return _LIBS[path]
++    lib = ctypes.CDLL(path)
++    for name in ("magi_w4a8_unpack_sm70", "magi_w4a8_butterfly_sm70"):
++        fn = getattr(lib, name)
++        fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
++        fn.restype = ctypes.c_int
++    _LIBS[path] = lib
++    return lib
++
++
++def _compatible(q, sr, sc, cb, gs, rot, dtype):
++    if not (gs == 16 and rot == 256 and dtype == torch.float16 and
++            q.ndim == 2 and sr.ndim == 2 and sc.ndim == 1 and cb.numel() == 16 and
++            q.dtype in (torch.int8, torch.uint8) and sr.dtype == torch.float8_e4m3fn and
++            sc.dtype == torch.float32 and cb.dtype == torch.float32):
++        return False
++    n, nb = q.shape
++    k = nb * 2
++    if n <= 0 or k <= 0 or k % 256 or n*k > 2**31-1 or sr.shape != (n,k//16) or sc.shape != (n,):
++        return False
++    if q.device.type != "cuda" or torch.cuda.get_device_capability(q.device) != (7,0):
++        return False
++    return all(t.device == q.device and t.is_contiguous() for t in (q,sr,sc,cb))
++
++
++def _launch(mode, q, sr, sc, cb, out):
++    n, nb = q.shape
++    lib = _load_lib()
++    name = "magi_w4a8_unpack_sm70" if mode == "unpack" else "magi_w4a8_butterfly_sm70"
++    with torch.cuda.device(q.device):
++        stream = torch.cuda.current_stream(q.device)
++        fn = getattr(lib, name)
++        status = fn(q.data_ptr(), sr.data_ptr(), sc.data_ptr(), cb.data_ptr(),
++                    out.data_ptr(), n, nb*2, stream.cuda_stream)
++        if status:
++            raise RuntimeError(f"{name} CUDA launch status {status}")
++
++
++def dequant_native(q, sr, sc, cb, group_size, convrot_groupsize, out_dtype, rotate_groups, mode=None):
++    """Returns a Tensor or None for unsupported/disabled path. CUDA async
++    semantics mirror PyTorch current stream; use the same row chunks for
++    unpack mode so rotation numerics/CUBLAS shape are preserved.
++    """
++    mode = mode or os.getenv("MAGI2_SM70_W4_MODE", "off")
++    if mode not in ("unpack", "butterfly"):
++        return None
++    if not _compatible(q, sr, sc, cb, group_size, convrot_groupsize, out_dtype):
++        return None
++    n, nb = q.shape
++    k = nb*2
++    try:
++        # Fail before allocating output if shared object missing.
++        _load_lib()
++        out = torch.empty((n,k), device=q.device, dtype=out_dtype)
++        if mode == "butterfly":
++            _launch(mode, q, sr, sc, cb, out)
++        else:
++            chunk_rows = max(1, (1 << 21)//k)
++            for start in range(0,n,chunk_rows):
++                end = min(start+chunk_rows,n)
++                work = torch.empty((end-start,k), device=q.device, dtype=torch.float32)
++                _launch("unpack", q[start:end], sr[start:end], sc[start:end], cb, work)
++                out[start:end].copy_(rotate_groups(work, convrot_groupsize).to(out_dtype))
++                del work
++        return out
++    except (OSError, AttributeError, RuntimeError) as e:
++        # Only synchronous loader/launch/allocation failures can be recovered
++        # here. Illegal-access async device errors require a fresh process.
++        return _failure(f"SM70 W4 native mode {mode}: {e}")
+diff --git a/backend/w4a8_ops.py b/backend/w4a8_ops.py
+index a816367..2087001 100644
+--- a/backend/w4a8_ops.py
++++ b/backend/w4a8_ops.py
+@@ -148,6 +148,11 @@ def chunked_hyper_post(
+ 
+     ``reuse``: write the result over ``s``. Each row depends only on itself, and a long video saves a block of GBs."""
+     t_len = s.shape[0]
++    if os.environ.get("MAGI2_SM70_MHC", "0") == "1":
++        from .sm70_mhc import post as _mhc_post
++        candidate = _mhc_post(s,out,h_post,h_res,reuse=reuse and t_len > chunk)
++        if candidate is not None:
++            return candidate
+     if t_len <= chunk and s.device == out.device:
+         spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
+         return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+@@ -190,7 +195,12 @@ def chunked_hyper_pre(self, s: Tensor, ctx, chunk: int = 4096) -> tuple[Tensor,
+                 m = m / (m.sum(dim=-1, keepdim=True) + self.EPS)
+             h_post[st:en] = (2 * torch.sigmoid(post)).to(s.dtype)
+             h_res[st:en] = m.to(s.dtype)
+-            mixed[st:en] = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), sc.float()).to(s.dtype)
++            pre_scale = torch.sigmoid(pre).to(s.dtype)
++            fused = None
++            if os.environ.get("MAGI2_SM70_MHC", "0") == "1":
++                from .sm70_mhc import mixed as _mhc_mixed
++                fused = _mhc_mixed(sc,pre_scale.contiguous())
++            mixed[st:en] = fused if fused is not None else torch.einsum("tn,tnc->tc", pre_scale.float(), sc.float()).to(s.dtype)
+         offset += sz
+     return h_post, h_res, mixed
+ 
+@@ -804,6 +814,20 @@ def _unpack_qtip_rotated_triton(
+     out_dtype = _compute_dtype(packed.device)
+     if out is None or out.shape != out_shape or out.dtype != out_dtype or out.device != packed.device:
+         out = torch.empty(out_shape, dtype=out_dtype, device=packed.device)
++    if (_is_sm70(packed.device) and os.getenv("MAGI2_SM70_QTIP2_OPT", "0") == "1"
++            and not getattr(_unpack_qtip_rotated_triton, "_sm70_tiled_failed", False)):
++        try:
++            from .sm70_qtip2_opt import from_env as _qtip2_opt_unpack
++            result = _qtip2_opt_unpack(packed, sr, sc, lut, group_size=group_size, out=out)
++            if not getattr(_unpack_qtip_rotated_triton, "_sm70_tiled_announced", False):
++                print("[MAGI2-SM70] exact tiled QTIP2 unpack enabled", flush=True)
++                _unpack_qtip_rotated_triton._sm70_tiled_announced = True
++            return result
++        except torch.cuda.OutOfMemoryError:
++            raise
++        except Exception as exc:
++            _unpack_qtip_rotated_triton._sm70_tiled_failed = True
++            print(f"[MAGI2-SM70] tiled QTIP2 unpack failed; using original: {exc}", flush=True)
+     block_bytes = 64
+     grid = (n_total, triton.cdiv(nb, block_bytes))
+     _unpack_qtip_rotated_kernel[grid](
+@@ -998,6 +1022,15 @@ def _grouped_mm_triton(x: Tensor, w: Tensor, tile_table: Tensor, bm: int) -> Ten
+         if (not _can_use_sm70_qtip2_triton(x.device)
+                 or x.dtype != torch.float16 or w.dtype != torch.float16):
+             raise RuntimeError("SM70 grouped GEMM requires opted-in FP16 QTIP2")
++        # Independent optional tuning; only select after exact real-weight benchmark.
++        # QTIP2 full shapes: GU N=4096 K=512, DOWN N=512 K=2048.
++        cfg_key = "MAGI2_SM70_GEMM_GU" if (n,k)==(4096,512) else ("MAGI2_SM70_GEMM_DN" if (n,k)==(512,2048) else None)
++        cfg = os.getenv(cfg_key, "") if cfg_key else ""
++        if cfg:
++            vals = tuple(map(int, cfg.split(",")))
++            if len(vals)!=4 or vals[0] not in (32,64,128) or vals[1] not in (32,64,128) or vals[2] not in (4,8) or vals[3] not in (1,2,3):
++                raise ValueError("invalid SM70 GEMM tuning configuration")
++            bn,bk,num_warps,num_stages = vals
+         if n % bn != 0 or k % bk != 0:
+             raise RuntimeError("SM70 grouped GEMM requires whole N/K tiles")
+         if os.environ.get("MAGI2_SM70_TRITON_STAGE1", "0") == "1":
+@@ -1023,6 +1056,11 @@ def _small_to_card(values: list, dtype: torch.dtype, device: torch.device) -> Te
+ def _build_tile_table(counts: list[int], device: torch.device) -> tuple[Tensor, int]:
+     total_rows = sum(counts)
+     bm = 32 if total_rows <= max(1, len(counts)) * 32 else 64
++    # Optional large-routed-row M tile. Keep small and non-SM70 cases untouched.
++    if bm == 64 and _is_sm70(device):
++        configured_bm = int(os.getenv("MAGI2_SM70_GEMM_BM", "64"))
++        if configured_bm in (32,64,128):
++            bm = configured_bm
+     tiles: list[tuple[int, int, int]] = []
+     offset = 0
+     for idx, n in enumerate(counts):
+@@ -1110,6 +1148,12 @@ def dequant_w4a8(
+         if codebook is None:
+             raise ValueError("SM70 W4A8 fallback requires the stored 16-entry codebook")
+         cb = codebook.to(device=q_flat.device, dtype=torch.float32)
++        if os.environ.get("MAGI2_SM70_W4_MODE", "off") in ("unpack", "butterfly"):
++            from .sm70_w4a8_fused import dequant_native
++            native = dequant_native(q_flat, sr_flat, sc_flat, cb, group_size,
++                                    convrot_groupsize, out_dtype, rotate_groups)
++            if native is not None:
++                return native.reshape(*orig_leading, k_cols)
+         # Decode one bounded row chunk at a time; no CUDA ck import / SM80 launch.
+         rows_per_chunk = max(1, (1 << 21) // k_cols)
+         out = torch.empty((total_rows, k_cols), device=q_flat.device, dtype=out_dtype)
+@@ -1449,6 +1493,11 @@ class StreamingMagi2Wrapper:
+         self._layer_moe_ram_bytes = 0
+         self._layer_non_moe_cache: dict[int, dict[str, Tensor]] = {}
+         self._layer_non_moe_cache_bytes = 0
++        self._layer_non_moe_vram: dict[int, dict[str, Tensor]] = {}
++        self._layer_non_moe_vram_bytes = 0
++        self._non_moe_vram_plan: dict[int, int] = {}
++        self._split_cache_planned = False
++        self._split_cache_enabled = False
+         self._copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+         self._slot_events: list[torch.cuda.Event | None] = (
+             [torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()] if device.type == "cuda" else [None, None, None]
+@@ -1556,6 +1605,12 @@ class StreamingMagi2Wrapper:
+         self._drain_prefetches()
+         self._layer_moe_vram.clear()
+         self._layer_moe_vram_bytes = 0
++        self._layer_non_moe_vram.clear()
++        self._layer_non_moe_vram_bytes = 0
++        self._non_moe_vram_plan.clear()
++        self._non_moe_ram_target = self._all_non_moe_bytes() if self._cache_all_non_moe else 0
++        self._split_cache_enabled = False
++        self._split_cache_planned = True
+         self.set_vram_cache_gb(0.0)
+ 
+     def keep_ram_free(self, extra_bytes: int) -> None:
+@@ -1605,6 +1660,9 @@ class StreamingMagi2Wrapper:
+         self._layer_moe_vram.clear()
+         self._layer_moe_ram.clear()
+         self._layer_non_moe_cache.clear()
++        self._layer_non_moe_vram.clear()
++        self._non_moe_vram_plan.clear()
++        self._layer_non_moe_vram_bytes = 0
+         self._layer_moe_vram_bytes = 0
+         self._layer_moe_ram_bytes = 0
+         self._layer_non_moe_cache_bytes = 0
+@@ -1808,7 +1866,7 @@ class StreamingMagi2Wrapper:
+                     b0, b1 = self.reader.tensor_info(k)["data_offsets"]
+                     est_bytes += b1 - b0
+ 
+-        can_vram = want_vram and (self._layer_moe_vram_bytes + est_bytes <= self.vram_cache_bytes)
++        can_vram = want_vram and self._vram_moe_fits(est_bytes)
+         can_ram = want_ram and self._ram_moe_fits(est_bytes)
+         if self._cache_all_non_moe:
+             # Check before allocating a full expert pack on the host; the
+@@ -1821,19 +1879,32 @@ class StreamingMagi2Wrapper:
+ 
+         pack = self._read_moe_pack(gu_prefix, dn_prefix, is_prog=is_prog, is_e8p=is_e8p, is_qtip=is_qtip)
+         item_bytes = sum(_tensor_bytes(v) for v in pack.values())
+-        if can_vram and self._layer_moe_vram_bytes + item_bytes <= self.vram_cache_bytes:
+-            gpu_pack = {
+-                k: (v.to(self.device, dtype=torch.float32 if k.endswith("_cb") else v.dtype) if v is not None else None)
+-                for k, v in pack.items()
+-            }
+-            self._layer_moe_vram[layer_idx] = gpu_pack
+-            self._layer_moe_vram_bytes += item_bytes
+-            return gpu_pack, gpu_pack["gu_cb"], gpu_pack["dn_cb"]
++        if can_vram:
++            gpu_bytes = sum(v.numel() * 4 if k.endswith("_cb") and v is not None else _tensor_bytes(v)
++                            for k, v in pack.items())
++            if self._vram_moe_fits(gpu_bytes) and (not self._split_cache_enabled or self._gpu_has_room(gpu_bytes)):
++                gpu_pack = {}
++                try:
++                    for k, v in pack.items():
++                        gpu_pack[k] = v.to(self.device, dtype=torch.float32 if k.endswith("_cb") else v.dtype) if v is not None else None
++                except torch.cuda.OutOfMemoryError:
++                    if not self._split_cache_enabled:
++                        raise
++                    gpu_pack.clear()
++                    torch.cuda.empty_cache()
++                    print(f"[MAGI2-CACHE] expert GPU allocation fallback at layer={layer_idx}", flush=True)
++                else:
++                    self._layer_moe_vram[layer_idx] = gpu_pack
++                    self._layer_moe_vram_bytes += sum(_tensor_bytes(v) for v in gpu_pack.values())
++                    return gpu_pack, gpu_pack["gu_cb"], gpu_pack["dn_cb"]
+ 
+         if can_ram and self._ram_moe_fits(item_bytes):
+             # Double-check free RAM before retaining ~6.6 GiB layer (leave headroom for batch states)
+             avail = _mem_available_bytes()
+-            if avail is None or avail - item_bytes >= self._ram_reserve_bytes:
++            # O_DIRECT has already allocated these standalone tensors. Only the
++            # mmap/clone branch needs a *second* full layer's allocation.
++            additional = 0 if self._split_cache_enabled and self.reader.has_direct_io else item_bytes
++            if avail is None or avail - additional >= self._ram_reserve_bytes:
+                 # When read via O_DIRECT, tensors are already standalone CPU RAM (no duplicate clone needed!)
+                 ram_pack = pack if self.reader.has_direct_io else {k: (v.clone() if v is not None else None) for k, v in pack.items()}
+                 self._layer_moe_ram[layer_idx] = ram_pack
+@@ -1939,6 +2010,103 @@ class StreamingMagi2Wrapper:
+             out[key] = self.reader.read_tensor_direct(key) if use_direct else self.reader.read_tensor(key, "cpu")
+         return out
+ 
++    def _non_moe_layer_bytes(self, layer_idx: int) -> int:
++        return sum(self.reader.tensor_info(k)["data_offsets"][1] - self.reader.tensor_info(k)["data_offsets"][0]
++                   for k in self._non_moe_keys(layer_idx))
++
++    def _all_non_moe_bytes(self) -> int:
++        return sum(self._non_moe_layer_bytes(i) for i in self._layer_keys)
++
++    def _vram_moe_fits(self, est_bytes: int) -> bool:
++        outstanding = max(0, sum(self._non_moe_vram_plan.values()) - self._layer_non_moe_vram_bytes)
++        return (self._layer_moe_vram_bytes + self._layer_non_moe_vram_bytes
++                + outstanding + est_bytes <= self.vram_cache_bytes)
++
++    def _gpu_has_room(self, nbytes: int) -> bool:
++        # Check the physical device, not just cache accounting. Retain 1 GiB
++        # genuinely available memory in addition to the allocation. Reserved
++        # PyTorch scratch is released only if our opt-in allocation is tight.
++        reserve = 2**30
++        free, _ = torch.cuda.mem_get_info(self.device)
++        if free - nbytes < reserve:
++            torch.cuda.empty_cache()
++            free, _ = torch.cuda.mem_get_info(self.device)
++        return free - nbytes >= reserve
++
++    def _plan_split_cache(self) -> None:
++        # Decide at the first layer, AFTER pipeline auto caps/cache reductions.
++        # No eligibility => the original exact cache allocation policy.
++        if self._split_cache_planned:
++            return
++        self._split_cache_planned = True
++        if (os.environ.get("MAGI2_CACHE_NONMOE_VRAM", "0") != "1"
++                or not self._cache_all_non_moe or not _is_sm70(self.device)
++                or self.batch_size != 1 or self.cache_mode != "Off (Exact)"
++                or self._prog_reader is not None or len(self.model.block.layers) != 40
++                or self._moe_indices != list(range(2, 38))):
++            return
++        all_nonmoe = self._all_non_moe_bytes()
++        moved = {i: self._non_moe_layer_bytes(i) for i in range(4)}
++        moved_bytes = sum(moved.values())
++        expert_ram, expert_gpu = [], []
++        for i in self._moe_indices:
++            total, gpu_total = 0, 0
++            for bank in ("W_gate_up", "W_down"):
++                prefix = f"block.layers.{i}.mlp.moe_mlp.{bank}"
++                marker = self._layer_markers.get(i, {}).get(prefix, {})
++                if marker.get("format") != "qtip_tcq_2bit":
++                    return
++                for suffix in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook_qtip"):
++                    k = f"{prefix}.{suffix}"
++                    if k not in self.reader:
++                        return
++                    info = self.reader.tensor_info(k)
++                    b0, b1 = info["data_offsets"]
++                    total += b1 - b0
++                    if suffix == "weight_codebook_qtip":
++                        import math
++                        gpu_total += math.prod(info["shape"]) * 4
++                    else:
++                        gpu_total += b1 - b0
++            expert_ram.append(total)
++            expert_gpu.append(gpu_total)
++        g = moved_bytes
++        host = all_nonmoe - moved_bytes
++        n_gpu = 0
++        for h, v in zip(expert_ram, expert_gpu):
++            # Exactly mirror the greedy layer ordering (GPU first; RAM next).
++            if g + v <= self.vram_cache_bytes:
++                g += v
++                n_gpu += 1
++            else:
++                host += h
++        # UI/LoRA has extra host memory demand. When full residency is infeasible,
++        # permit the same exact placement only if it adds a resident expert layer
++        # without exceeding either cache budget. Otherwise use the original layout.
++        if host > self.ram_cache_bytes and os.environ.get("MAGI2_CACHE_NONMOE_PARTIAL", "0") == "1":
++            def _fit_hosts(gpu_start, host_start):
++                gpu_used, host_used = gpu_start, host_start
++                ng, nh = 0, 0
++                for hsize, gsize in zip(expert_ram, expert_gpu):
++                    if gpu_used + gsize <= self.vram_cache_bytes:
++                        gpu_used += gsize; ng += 1
++                    elif host_used + hsize <= self.ram_cache_bytes:
++                        host_used += hsize; nh += 1
++                return ng, nh, gpu_used, host_used
++            ng0, nh0, _, _ = _fit_hosts(0, all_nonmoe)
++            ng1, nh1, g1, h1 = _fit_hosts(moved_bytes, all_nonmoe-moved_bytes)
++            if ng1+nh1 > ng0+nh0:
++                print(f"[MAGI2-CACHE] split partial plan: {ng1+nh1}/36 experts vs {ng0+nh0}/36, GPU={g1/2**30:.3f}, host={h1/2**30:.3f} GiB",flush=True)
++                g, host, n_gpu = g1, h1, ng1
++        if (not moved_bytes or moved_bytes > self.vram_cache_bytes
++                or host > self.ram_cache_bytes or not self._gpu_has_room(moved_bytes)):
++            print(f"[MAGI2-CACHE] split not fitting: planned GPU={g/2**30:.3f}, host={host/2**30:.3f} GiB", flush=True)
++            return
++        self._split_cache_enabled = True
++        self._non_moe_vram_plan = moved
++        self._non_moe_ram_target = all_nonmoe - moved_bytes
++        print(f"[MAGI2-CACHE] split enabled: GPU={g/2**30:.3f} ({n_gpu} expert layers + {moved_bytes/2**30:.3f} GiB nonmoe), host={host/2**30:.3f} (expert layers limited by host budget)", flush=True)
++
+     def _ram_moe_fits(self, est_bytes: int) -> bool:
+         # Hold the portion of the non-MoE target that has not yet been loaded.
+         # An unfilled reservation prevents a later expert pack crowding out
+@@ -1961,10 +2129,16 @@ class StreamingMagi2Wrapper:
+             f"gpu_experts_gib={self._layer_moe_vram_bytes / 2**30:.3f} "
+             f"ram_experts_gib={self._layer_moe_ram_bytes / 2**30:.3f} "
+             f"ram_nonmoe_gib={self._layer_non_moe_cache_bytes / 2**30:.3f} "
++            f"gpu_nonmoe_layers={len(self._layer_non_moe_vram)} "
++            f"gpu_nonmoe_gib={self._layer_non_moe_vram_bytes / 2**30:.3f} "
+             f"host_available_gib={avail_gib:.3f}", flush=True,
+         )
+ 
+     def _get_non_moe_dict(self, layer_idx: int) -> dict[str, Tensor]:
++        self._plan_split_cache()
++        cached_gpu = self._layer_non_moe_vram.get(layer_idx)
++        if cached_gpu is not None:
++            return cached_gpu
+         cached = self._layer_non_moe_cache.get(layer_idx)
+         if cached is not None:
+             return cached
+@@ -1983,6 +2157,27 @@ class StreamingMagi2Wrapper:
+                 self._next_non_moe_idx = None
+             data = self._read_non_moe_dict(layer_idx)
+ 
++        if layer_idx in self._non_moe_vram_plan:
++            item_bytes = sum(_tensor_bytes(v) for v in data.values())
++            if (self._layer_moe_vram_bytes + self._layer_non_moe_vram_bytes + item_bytes <= self.vram_cache_bytes
++                    and self._gpu_has_room(item_bytes)):
++                gpu_data = {}
++                try:
++                    for k, v in data.items():
++                        # Preserve storage dtype and bytes, including FP8 scale bytes.
++                        gpu_data[k] = v.to(self.device, non_blocking=False)
++                except torch.cuda.OutOfMemoryError:
++                    gpu_data.clear()
++                    torch.cuda.empty_cache()
++                else:
++                    self._layer_non_moe_vram[layer_idx] = gpu_data
++                    self._layer_non_moe_vram_bytes += sum(_tensor_bytes(v) for v in gpu_data.values())
++                    return gpu_data
++            # Allocation/headroom failed: move this planned reservation back to
++            # RAM. Remaining experts may stream rather than exceeding caps.
++            self._non_moe_ram_target += self._non_moe_vram_plan.pop(layer_idx)
++            print(f"[MAGI2-CACHE] nonmoe GPU fallback layer={layer_idx}", flush=True)
++
+         # Prioritize MoE layers (6.82 GiB each, saves ~2.3s/step) over MoE non-MoE weights (OS page cache handles those).
+         # Always cache the 4 tiny dense layers (1.75 GiB total) + cache MoE non-MoE only when RAM budget >= 160 GiB.
+         should_cache_non_moe = (
+@@ -1995,7 +2190,8 @@ class StreamingMagi2Wrapper:
+             reserved = self._prog_reader.ram_cache_bytes if self._prog_reader is not None else 0
+             if self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + item_bytes <= self.ram_cache_bytes - reserved:
+                 avail = _mem_available_bytes()
+-                if avail is None or avail - item_bytes >= self._ram_reserve_bytes:
++                additional = 0 if self._split_cache_enabled and self.reader.has_direct_io else item_bytes
++                if avail is None or avail - additional >= self._ram_reserve_bytes:
+                     self._layer_non_moe_cache[layer_idx] = (
+                         data if self.reader.has_direct_io else {k: v.clone() for k, v in data.items()}
+                     )
+@@ -2059,6 +2255,7 @@ class StreamingMagi2Wrapper:
+             self._non_moe_pool is None
+             or next_idx >= len(self.model.block.layers)
+             or next_idx in self._layer_non_moe_cache
++            or next_idx in self._layer_non_moe_vram
+             or self._next_non_moe_idx == next_idx
+         ):
+             return
+@@ -2087,7 +2284,7 @@ class StreamingMagi2Wrapper:
+                 if k in self.reader:
+                     b0, b1 = self.reader.tensor_info(k)["data_offsets"]
+                     est_bytes += b1 - b0
+-        if (self.vram_cache_bytes > 0 and self._layer_moe_vram_bytes + est_bytes <= self.vram_cache_bytes) or (
++        if (self.vram_cache_bytes > 0 and self._vram_moe_fits(est_bytes)) or (
+             self.ram_cache_bytes > 0 and self._ram_moe_fits(est_bytes)
+         ):
+             return
+@@ -2126,7 +2323,11 @@ class StreamingMagi2Wrapper:
+             if key_fwd_ not in self._orig_linear_forwards:
+                 self._orig_linear_forwards[key_fwd_] = mod_.forward
+             base_fn_ = mod_.forward
+-            adapters_dev_ = [(a.to(dev), b.to(dev), sc_l) for a, b, sc_l in self._lora_map[prefix_]]
++            # CPU adapters are BF16, which Volta lacks native Tensor Core support for.
++            # Match the existing SM70/non-SM70 compute dtype once per layer load.
++            lora_dtype = _compute_dtype(dev)
++            adapters_dev_ = [(a.to(device=dev, dtype=lora_dtype), b.to(device=dev, dtype=lora_dtype), sc_l)
++                             for a, b, sc_l in self._lora_map[prefix_]]
+ 
+             def _make_lora_linear(m, fn, adps):
+                 def _lora_fwd(x: Tensor, sizes: list[int] | None = None) -> Tensor:
+@@ -2873,6 +3074,17 @@ class StreamingMagi2Wrapper:
+                         )
+                         if idx + 1 == total_layers:
+                             self._first_step_done = True
++                            if (self._split_cache_enabled and self._heads is not None
++                                    and len(self._layer_moe_vram) + len(self._layer_moe_ram) == len(self._moe_indices)):
++                                self._drain_prefetches()
++                                for slot in range(len(self._slot_pending)):
++                                    self._wait_slot(slot)
++                                self._pinned_stage.clear()
++                                for slot_map in self._direct_stage:
++                                    for abuf in slot_map.values():
++                                        abuf.release()
++                                self._direct_stage.clear()
++                                print("[MAGI2-CACHE] released completed cold-step staging", flush=True)
+                     return res
+                 return _wrapped
+ 
+diff --git a/nodes.py b/nodes.py
+index 661f9fd..45423cd 100644
+--- a/nodes.py
++++ b/nodes.py
+@@ -1163,6 +1163,29 @@ class MAGI2EmptyLatent:
+         },)
+ 
+ 
++# V100 experiment selector. This isolated service admits one generation at a time.
++from contextlib import contextmanager as _magi_contextmanager
++
++@_magi_contextmanager
++def _v100_kernel_profile(profile):
++    import os
++    keys = ("MAGI2_CACHE_NONMOE_VRAM", "MAGI2_SM70_W4_MODE", "MAGI2_SM70_QTIP2_OPT", "MAGI2_SM70_ATTN", "MAGI2_SM70_MHC", "MAGI2_PROFILE_LABEL")
++    old = {k: os.environ.get(k) for k in keys}
++    if profile == "Original SM70 (standard)":
++        os.environ.update(dict(zip(keys, ("0", "off", "0", "off", "0", ""))))
++    elif profile == "V100 Max (optimized)":
++        # Read the process's selected candidate switches, set by the verified launcher.
++        os.environ["MAGI2_PROFILE_LABEL"] = "SM70-max-v1"
++    else:
++        raise ValueError("Unknown SM70 kernel profile")
++    print("[MAGI2-SM70] kernel profile: " + profile, flush=True)
++    try:
++        yield
++    finally:
++        for k, v in old.items():
++            if v is None: os.environ.pop(k, None)
++            else: os.environ[k] = v
++
+ class MAGI2Sampler:
+     CATEGORY = "MAGI-2"
+     RETURN_TYPES = ("MAGI2_SAMPLES", "STRING")
+@@ -1207,6 +1230,10 @@ class MAGI2Sampler:
+                     "default": "Flash H8", "advanced": True,
+                     "tooltip": "Attention for the first 20% of steps when using Spark. Kitchen Attention uses Comfy Kitchen INT8.",
+                 }),
++                "sm70_kernel_profile": (["V100 Max (optimized)", "Original SM70 (standard)"], {
++                    "default": "V100 Max (optimized)",
++                    "tooltip": "Optimized kernels can differ slightly in floating-point results. Original selects the prior validated SM70 kernels and cache policy; no model or LoRA change.",
++                }),
+                 "sampler": ("SAMPLER", {"advanced": True}),
+                 "sigmas": ("SIGMAS", {"advanced": True}),
+                 "ref_latents": ("MAGI2_REF_LATENTS", {"advanced": True}),
+@@ -1239,6 +1266,7 @@ class MAGI2Sampler:
+         ref_latents=None,
+         unique_id=None,
+         spark_warmup: str = "Flash H8",
++        sm70_kernel_profile: str = "V100 Max (optimized)",
+     ):
+         import time
+ 
+@@ -1324,21 +1352,22 @@ class MAGI2Sampler:
+         import torch
+ 
+         try:
+-            out = sample_latents(
+-                model, positive, width, height, seconds, fps,
+-                int(steps), int(top_k), int(seed),
+-                guide_audio=latent_image.get("guide_audio"), film_cb=_on_film if emit else None,
+-                plan_cb=(lambda plan: notify(unique_id, fit=plan)) if emit else None,
+-                first_frame=first_frame, progress_cb=_on_progress, cache_mode=cache_mode, batch_size=batch_size,
+-                sampler_name=sampler_name, scheduler=scheduler,
+-                video_shift=float(video_shift), audio_shift=float(audio_shift),
+-                sampler=sampler, sigmas=sigmas, ref_latents=ref_latents,
+-                attention_backend=attention_backend,
+-                save_resume_checkpoint=bool(save_resume_checkpoint),
+-                preview_step=int(preview_step),
+-                spark_keep_percent=float(spark_keep_percent),
+-                spark_warmup=spark_warmup,
+-            )
++            with _v100_kernel_profile(sm70_kernel_profile):
++                out = sample_latents(
++                    model, positive, width, height, seconds, fps,
++                    int(steps), int(top_k), int(seed),
++                    guide_audio=latent_image.get("guide_audio"), film_cb=_on_film if emit else None,
++                    plan_cb=(lambda plan: notify(unique_id, fit=plan)) if emit else None,
++                    first_frame=first_frame, progress_cb=_on_progress, cache_mode=cache_mode, batch_size=batch_size,
++                    sampler_name=sampler_name, scheduler=scheduler,
++                    video_shift=float(video_shift), audio_shift=float(audio_shift),
++                    sampler=sampler, sigmas=sigmas, ref_latents=ref_latents,
++                    attention_backend=attention_backend,
++                    save_resume_checkpoint=bool(save_resume_checkpoint),
++                    preview_step=int(preview_step),
++                    spark_keep_percent=float(spark_keep_percent),
++                    spark_warmup=spark_warmup,
++                )
+         except torch.cuda.OutOfMemoryError as exc:
+             from .backend.pipeline import longest_seconds
+ 

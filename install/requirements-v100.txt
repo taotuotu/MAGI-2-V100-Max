@@ -1,0 +1,36 @@
+# Tested runtime package versions. Torch/torchvision are installed from cu126
+# index separately; the SM70 Triton fork is a separately verified overlay.
+# Optional ComfyUI nodes (kornia/spandrel/PyOpenGL/etc.) are not required.
+comfyui-frontend-package==1.58.5
+comfyui-workflow-templates==0.11.106
+comfyui-embedded-docs==0.5.16
+comfy-aimdo==0.6.0
+comfy-kitchen==0.2.45
+transformers==5.27.1
+tokenizers==0.23.3
+diffusers==0.44.0
+accelerate==1.14.0
+huggingface-hub==2.8.0
+safetensors==0.8.0
+numpy==2.3.5
+scipy==1.18.1
+Pillow==13.0.0
+einops==0.8.2
+imageio==2.38.2
+imageio-ffmpeg==0.8.2
+soundfile==0.14.0
+pydantic==2.14.4
+torchsde==0.2.6
+av==18.1.1
+aiohttp==3.14.5
+yarl==1.25.1
+PyYAML==6.0.3
+tqdm==4.70.0
+psutil==7.2.2
+sentencepiece==0.2.2
+alembic==1.20.1
+SQLAlchemy==2.1.10
+filelock==4.7.0
+requests==2.34.2
+simpleeval==1.0.8
+blake3==1.0.12
