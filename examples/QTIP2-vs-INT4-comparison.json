@@ -1,0 +1,35 @@
+{
+  "reference": {
+    "width": 640,
+    "height": 352,
+    "fps": 12.5,
+    "audio_rate": 44100,
+    "audio_channels": 2,
+    "frames": 65,
+    "samples": 229376,
+    "duration_s": 5.2,
+    "audio_rms": 0.004450537264347076,
+    "audio_peak": 0.02653888799250126,
+    "mean_motion": 8.55390739440918,
+    "mean": 101.00611699173223,
+    "std": 61.21319975025557
+  },
+  "candidate": {
+    "width": 640,
+    "height": 352,
+    "fps": 12.5,
+    "audio_rate": 44100,
+    "audio_channels": 2,
+    "frames": 65,
+    "samples": 229376,
+    "duration_s": 5.2,
+    "audio_rms": 0.006603957619518042,
+    "audio_peak": 0.04347129538655281,
+    "mean_motion": 12.741063117980957,
+    "mean": 105.95978103602127,
+    "std": 62.73559829857058
+  },
+  "rgb_psnr": 14.55425278502696,
+  "rgb_mae": 29.399921417236328,
+  "audio_corr_at_zero_lag": 0.744148636556181
+}

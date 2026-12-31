@@ -30,6 +30,25 @@ All clips were generated with an original snow-fox test prompt. These are non-co
 
 ![Original vs Max, 16 steps](examples/16step-original-vs-Max.jpg)
 
+### INT4 ConvRot experiment (2026-12-31)
+
+We also successfully generated a native 6-step video on the same single V100 using the 228.04 GiB INT4 ConvRot quantization (separate experimental port; Q4 code is not yet in this patch set).
+
+| 6-step, same test prompt / seed | QTIP2 Max | INT4 ConvRot |
+|---|---:|---:|
+| End-to-end | **6m31s** | **12m25s** |
+| Warm step median | 42.9 s | 101.9 s |
+| Expert layers resident | 35/36 | 18/36 |
+| Warm-step SSD read | 3.258 GiB | 109.27 GiB |
+
+The maintainer found the INT4 sample visually clearer, but it took 1.91× as long and generated different motion/framing. This is one subjective sample comparison rather than a general quality guarantee.
+
+[Full Q4 benchmark](docs/INT4-CONVROT-BENCHMARK.md) · [Q4 MP4](examples/V100-INT4-ConvRot-DMD2-6step.mp4) · [Q2/Q4 frames](examples/QTIP2-vs-INT4-6step.jpg)
+
+![QTIP2 versus INT4 ConvRot](examples/QTIP2-vs-INT4-6step.jpg)
+
+中文：同种子同六步，Q4 实测 12 分 25 秒，Q2 实测 6 分 31 秒。项目维护者主观认为该 Q4 样片更清晰；Q4 每热步读取约 109.27 GiB SSD，画面和动作亦有差异。此处仅发布基准和样片，Q4 适配代码尚未并入当前安装补丁。
+
 ### What changed
 
 - SM70-friendly W4A8 compressed non-MoE dequantization and butterfly rotation.
